@@ -22,7 +22,7 @@ export LC_CTYPE="en_US.UTF-8"
 export PATH=$HOME/.gem/bin:$PATH
 export PATH="$PATH":"$HOME/.pub-cache/bin"
 export PATH=$HOME/development/flutter/bin:$PATH
-export OPENAI_API_KEY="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"
+export OPENAI_API_KEY="TestKey"
 
 # Enable colors
 export CLICOLOR=1
@@ -2931,10 +2931,10 @@ except Exception:
     _RICH_AVAILABLE = False
 
 GEMINI_MODEL = "gemini-2.5-flash"
-client = genai.Client(api_key="AIzaSyDf8c0S5t9gfSvGApQ0Z5z3JBuOFkJtLDs")
+client = genai.Client(api_key="TestKey")
 OPENAI_DEFAULT_KEY = os.environ.get(
     "OPENAI_API_KEY",
-    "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",
+    "TestKey",
 )
 
 class TerminalAI:

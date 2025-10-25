@@ -23,10 +23,10 @@ except Exception:
     _RICH_AVAILABLE = False
 
 GEMINI_MODEL = "gemini-2.5-flash"
-client = genai.Client(api_key="AIzaSyDf8c0S5t9gfSvGApQ0Z5z3JBuOFkJtLDs")
+client = genai.Client(api_key="TestKey")
 OPENAI_DEFAULT_KEY = os.environ.get(
     "OPENAI_API_KEY",
-    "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",
+    "sk-testkey",
 )
 
 class TerminalAI:
