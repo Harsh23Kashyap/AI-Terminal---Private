@@ -819,12 +819,12 @@ gc() {
 
   {
     echo ""
-    echo ""
     echo "──────────────────────────────"
     printf "Branch : %s\n" "$branch"
     printf "Author : %s\n" "$author"
     printf "Date   : %s\n" "$date_str"
     echo "──────────────────────────────"
+     echo ""
   } > "$tmp_file"
 
   ${EDITOR:-vim} "$tmp_file"
