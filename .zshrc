@@ -960,7 +960,15 @@ gp() {
   behind=$(git rev-list --count HEAD.."${upstream}" 2>/dev/null)
   [[ -n "$upstream" && "$upstream" != "none" ]] && echo "${GRAY}Sync:${RESET} ${GREEN}↑${ahead}${RESET} ${RED}↓${behind}${RESET}" || echo "${GRAY}No upstream tracking.${RESET}"
   echo "──────────────────────────────────────────────"
-  read -rp "Proceed with push? (y/N): " confirm
+  
+  # Show files being pushed
+  echo "${GRAY}Files to push:${RESET}"
+  git diff --name-only HEAD~"${ahead:-0}"..HEAD 2>/dev/null | while read -r file; do
+    echo "  ${GREEN}+${RESET} $file"
+  done
+  
+  echo "──────────────────────────────────────────────"
+  read -r "confirm?Proceed with push? (y/N): "
   [[ "$confirm" =~ ^[Yy]$ ]] || { echo "${RED}❌ Push canceled.${RESET}"; return 1; }
   if git push --set-upstream origin "$branch" --progress; then
     echo "${GREEN}✅ Push complete for:${RESET} ${BOLD}${branch}${RESET}"
