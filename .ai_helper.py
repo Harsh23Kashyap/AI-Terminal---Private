@@ -23,10 +23,10 @@ except Exception:
     _RICH_AVAILABLE = False
 
 GEMINI_MODEL = "gemini-2.5-flash"
-client = genai.Client(api_key="TestKey")
+client = genai.Client(api_key="API_KEY")
 OPENAI_DEFAULT_KEY = os.environ.get(
     "OPENAI_API_KEY",
-    "sk-testkey",
+    "API_KEY",
 )
 
 class TerminalAI:
@@ -49,8 +49,14 @@ class TerminalAI:
         except Exception:
             self.openai_client = None
         self.last_status = None  # track which provider answered / why
+        self.disable_spinner = False  # allow callers to disable spinner output
 
     def _start_spinner(self, phases=("Thinking", "Analysing"), interval=0.5):
+        if self.disable_spinner:
+            class _Noop:
+                def set(self):
+                    pass
+            return _Noop()
         stop_event = threading.Event()
 
         def _spin():
@@ -385,6 +391,82 @@ Use fenced bash blocks for commands. Ensure macOS compatibility."""
         except Exception as e:
             return f"Error generating response: {str(e)}"
 
+    def generate_commit_message(self) -> str:
+        """
+        Generate a concise, high-quality commit message from the currently STAGED
+        changes. Prefers OpenAI and falls back to Gemini, aligned with the rest
+        of the client's provider selection.
+
+        Returns a plain-text commit message (subject line + optional body) with
+        no markdown fences, ready to be written directly to a commit message file.
+        """
+        # Collect repository context and staged diffs
+        try:
+            repo_root_result = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if repo_root_result.returncode != 0:
+                return "chore: prepare commit (no git repository detected)"
+
+            # Basic branch info
+            branch_result = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            branch_name = (branch_result.stdout or "").strip() or "unknown"
+
+            # Staged file summary and patch
+            name_status = subprocess.run(
+                ["git", "diff", "--cached", "--name-status"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            patch = subprocess.run(
+                ["git", "diff", "--cached", "-U0"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+            staged_summary = (name_status.stdout or "").strip()
+            staged_patch = (patch.stdout or "").strip()
+
+            if not staged_summary:
+                return "chore: empty commit (no staged changes)"
+
+            # Build prompt for the model
+            prompt = (
+                "You are an expert at writing high-quality commit messages. "
+                "Given the staged changes below (file list and unified diff hunks), "
+                "produce a concise, conventional-style commit message.\n\n"
+                f"Branch: {branch_name}\n\n"
+                "STAGED FILES (name-status):\n"
+                f"{staged_summary}\n\n"
+                "STAGED DIFF (unified, context=0):\n"
+                f"{staged_patch}\n\n"
+                "Requirements:\n"
+                "- Start with a single-line subject (<= 72 chars) using a suitable conventional prefix (feat, fix, chore, refactor, docs, test, perf, build).\n"
+                "- Then include a very brief overall summary (1-2 sentences) of the changes.\n"
+                "- After the summary, list per-file changes, one per line, in the form: 'Serial Number: filename - concise description of what changed'. Cover all staged files.\n"
+                "- If helpful, add a short body after the per-file lines (wrap at ~72-80 chars).\n"
+                "- Mention notable modules or user-facing impacts when relevant.\n"
+                "- No code fences, no Markdown headings, no extraneous commentary.\n"
+                "- Output plain text ready to be used as a commit message.\n"
+            )
+
+            try:
+                return (self._generate_with_fallback(prompt) or "").strip()
+            except Exception as e:
+                return f"chore: commit message generation failed ({str(e)})"
+        except Exception as e:
+            return f"chore: commit message generation error ({str(e)})"
+
     def _parse_zshrc(self):
         """Parse .zshrc file to extract aliases and functions"""
         zshrc_path = os.path.expanduser("~/.zshrc")
@@ -551,7 +633,7 @@ Use clean Markdown formatting with fenced bash code blocks for commands. Focus o
 def main():
     if len(sys.argv) < 2:
         print("Usage: python3 ~/.ai_helper.py <mode> <input>")
-        print("Modes: ask, debug, help, aiaskzshrc")
+        print("Modes: ask, debug, help, aiaskzshrc, commitmsg")
         sys.exit(1)
     
     mode = sys.argv[1]
@@ -645,9 +727,16 @@ def main():
         else:
             print(response)
     
+    elif mode == "commitmsg":
+        # Generate a commit message from staged changes and print it
+        ai.disable_spinner = True  # ensure no spinner artifacts in commit text
+        message = ai.generate_commit_message()
+        # Do not print any provider/fallback notices; output must be clean
+        print(message)
+    
     else:
         print(f"Unknown mode: {mode}")
-        print("Available modes: ask, debug, help, aiaskzshrc")
+        print("Available modes: ask, debug, help, aiaskzshrc, commitmsg")
         sys.exit(1)
 
 if __name__ == "__main__":

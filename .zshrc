@@ -22,7 +22,7 @@ export LC_CTYPE="en_US.UTF-8"
 export PATH=$HOME/.gem/bin:$PATH
 export PATH="$PATH":"$HOME/.pub-cache/bin"
 export PATH=$HOME/development/flutter/bin:$PATH
-export OPENAI_API_KEY="TestKey"
+export OPENAI_API_KEY="API_KEY"
 
 # Enable colors
 export CLICOLOR=1
@@ -633,8 +633,12 @@ _git_header() {
 # STATUS
 # ──────────────────────────────────────────────
 gs() {
-  # Colors (use your existing)
-  local repo branch ahead term_width git_status
+  # Colors
+  RED=$(tput setaf 1); GREEN=$(tput setaf 2); YELLOW=$(tput setaf 3)
+  BLUE=$(tput setaf 4); CYAN=$(tput setaf 6)
+  GRAY=$(tput setaf 7); RESET=$(tput sgr0); BOLD=$(tput bold)
+
+  local repo branch ahead_str term_width git_status
 
   repo=$(basename "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null)
   if [[ -z "$repo" ]]; then
@@ -643,25 +647,62 @@ gs() {
   fi
 
   branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
-  ahead=$(git rev-list --left-right --count origin/"$branch"...HEAD 2>/dev/null | awk '{print "↑"$2" ↓"$1}')
+  [[ "$branch" == "HEAD" ]] && branch=$(git describe --tags --always)
+
+  read behind ahead < <(git rev-list --left-right --count origin/"$branch"...HEAD 2>/dev/null)
+  [[ $ahead -eq 0 && $behind -eq 0 ]] && ahead_str="✔ Up to date" || ahead_str="↑$ahead ↓$behind"
+
   term_width=$(tput cols)
   [[ $term_width -lt 80 ]] && term_width=80
 
   # -----------------------------------------
-  #  MODE 1: short grouped summary (default)
+  #  MODE: --summary
+  # -----------------------------------------
+  if [[ "$1" == "--summary" ]]; then
+    git_status=$(git status --porcelain 2>/dev/null)
+    echo ""
+    echo "📦 ${BOLD}${BLUE}${repo}${RESET} • Branch: ${YELLOW}${branch}${RESET} • ${GRAY}${ahead_str}${RESET}"
+    echo "🟢 $(grep -c '^A' <<< "$git_status") added | 🟡 $(grep -c '^ M' <<< "$git_status") modified | 🔴 $(grep -c '^D' <<< "$git_status") deleted | 🔵 $(grep -c '^??' <<< "$git_status") untracked"
+    echo ""
+    return
+  fi
+
+  # -----------------------------------------
+  #  MODE 1: grouped summary (default)
   # -----------------------------------------
   if [[ $# -eq 0 ]]; then
     echo ""
-    echo "${BOLD}${BLUE}${repo}${RESET} • Branch: ${YELLOW}${branch}${RESET} • ${GRAY}${ahead}${RESET}"
+    echo "${BOLD}${BLUE}${repo}${RESET} • Branch: ${YELLOW}${branch}${RESET} • ${GRAY}${ahead_str}${RESET}"
     printf '%*s\n' "$term_width" '' | tr ' ' '─'
 
     git_status=$(git status --porcelain 2>/dev/null)
     [[ -z "$git_status" ]] && { echo "✅ Working tree clean."; echo ""; return; }
 
-    local modified=() added=() deleted=() untracked=()
+    # Collect staged and unstaged file lists
+    local staged_files=() unstaged_files=()
+    while IFS= read -r file; do staged_files+=("$file"); done < <(git diff --name-only --cached 2>/dev/null)
+    while IFS= read -r file; do unstaged_files+=("$file"); done < <(git diff --name-only 2>/dev/null)
+
+    declare -A staged_map
+    for f in "${staged_files[@]}"; do staged_map["$f"]=1; done
+
+    local staged_only=() staged_modified=() modified=() added=() deleted=() untracked=()
 
     while IFS= read -r line; do
       local code="${line:0:2}" file="${line:3}"
+
+      # Case 1: File is staged (exists in index)
+      if [[ ${staged_map["$file"]+_} ]]; then
+        # Is it modified again after staging?
+        if printf '%s\n' "${unstaged_files[@]}" | grep -qx "$file"; then
+          staged_modified+=("$file")
+        else
+          staged_only+=("$file")
+        fi
+        continue
+      fi
+
+      # Case 2: Not staged, check porcelain codes
       case "$code" in
         M*|*M) modified+=("$file") ;;
         A*|*A) added+=("$file") ;;
@@ -670,6 +711,7 @@ gs() {
       esac
     done <<< "$git_status"
 
+    # Pretty group printer
     print_group() {
       local title="$1" color="$2"; shift 2
       local arr=("$@")
@@ -681,10 +723,12 @@ gs() {
       done
     }
 
+    print_group "💚 Staged + Modified:" "$GREEN$YELLOW" "${staged_modified[@]}"
+    print_group "🟢 Staged:" "$GREEN" "${staged_only[@]}"
     print_group "🟡 Modified:" "$YELLOW" "${modified[@]}"
-    print_group "🟢 Added:"    "$GREEN"  "${added[@]}"
-    print_group "🔴 Deleted:"  "$RED"    "${deleted[@]}"
-    print_group "🔵 Untracked:" "$CYAN"   "${untracked[@]}"
+    print_group "🔴 Deleted:" "$RED" "${deleted[@]}"
+    print_group "🔵 Untracked:" "$CYAN" "${untracked[@]}"
+    print_group "🟢 Added:" "$GREEN" "${added[@]}"
 
     echo ""
     printf '%*s\n' "$term_width" '' | tr ' ' '─'
@@ -692,120 +736,10 @@ gs() {
     return 0
   fi
 
-  # -----------------------------------------
-  #  MODE 2: table view (--table)
-  # -----------------------------------------
-  if [[ "$1" == "--table" ]]; then
-    git_status=$(git status --porcelain 2>/dev/null)
-    [[ -z "$git_status" ]] && { echo "✅ Working tree clean."; echo ""; return; }
-
-    # dynamic column ratios (based on term width)
-    local status_width=11
-    local date_width=15
-    local size_width=9
-    local author_width=18
-    local min_path_width=30
-    local min_msg_width=20
-
-    # total fixed (borders + paddings + fixed cols)
-    local fixed_total=$((status_width + date_width + size_width + author_width + 15))
-    local available=$((term_width - fixed_total))
-    if (( available < 50 )); then
-      # minimal mode fallback: cut commit message column
-      msg_width=0
-      path_width=$((term_width - fixed_total + 20))
-    else
-      msg_width=$((available / 2))
-      path_width=$((available - msg_width))
-      (( path_width < min_path_width )) && path_width=$min_path_width
-      (( msg_width < min_msg_width )) && msg_width=$min_msg_width
-    fi
-    local total_width=$((status_width + path_width + date_width + size_width + author_width + msg_width + 15))
-
-    echo ""
-    echo "${BOLD}${BLUE}${repo}${RESET} • Branch: ${YELLOW}${branch}${RESET} • ${GRAY}${ahead}${RESET}"
-    printf '%*s\n' "$total_width" '' | tr ' ' '─'
-
-    # Header
-    if (( msg_width > 0 )); then
-      printf "│ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │\n" \
-        "$status_width" "STATUS" "$path_width" "FILE PATH" "$date_width" "LAST MODIFIED" \
-        "$size_width" "SIZE" "$author_width" "AUTHOR" "$msg_width" "LAST COMMIT MSG"
-    else
-      printf "│ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │\n" \
-        "$status_width" "STATUS" "$path_width" "FILE PATH" "$date_width" "LAST MODIFIED" \
-        "$size_width" "SIZE" "$author_width" "AUTHOR"
-    fi
-
-    echo "├$(printf '%*s' $((status_width + 2)) '' | tr ' ' '─')┼$(printf '%*s' $((path_width + 2)) '' | tr ' ' '─')┼$(printf '%*s' $((date_width + 2)) '' | tr ' ' '─')┼$(printf '%*s' $((size_width + 2)) '' | tr ' ' '─')┼$(printf '%*s' $((author_width + 2)) '' | tr ' ' '─')$( ((msg_width>0)) && printf '┼%s' "$(printf '%*s' $((msg_width + 2)) '' | tr ' ' '─')" )┤"
-
-    print_row() {
-      local label="$1" color="$2" file="$3"
-      local repo_root absfile mtime size author msg truncated_msg folded_path
-      repo_root=$(git rev-parse --show-toplevel 2>/dev/null)
-      absfile="$repo_root/$file"
-
-      if [[ -e "$absfile" ]]; then
-        mtime=$(stat -f "%Sm" -t "%d-%b %H:%M" "$absfile" 2>/dev/null)
-        size=$(du -h "$absfile" 2>/dev/null | awk '{print $1}')
-      else
-        mtime="--"
-        size="--"
-      fi
-
-      author=$(git log -1 --pretty=format:'%an' -- "$file" 2>/dev/null)
-      msg=$(git log -1 --pretty=format:'%s' -- "$file" 2>/dev/null)
-      [[ -z "$author" ]] && author="--"
-      [[ -z "$msg" ]] && msg="--"
-      truncated_msg=$(printf "%s" "$msg" | awk -v len="$msg_width" '{ if(len>0 && length($0) > len-3) print substr($0,1,len-3)"..."; else print $0 }')
-      folded_path=$(fold -s -w "$path_width" <<< "$file")
-
-      local first_line=true
-      while IFS= read -r line; do
-        if $first_line; then
-          if (( msg_width > 0 )); then
-            printf "│ ${color}%-*s${RESET} │ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │\n" \
-              "$status_width" "$label" "$path_width" "$line" "$date_width" "$mtime" \
-              "$size_width" "$size" "$author_width" "$author" "$msg_width" "$truncated_msg"
-          else
-            printf "│ ${color}%-*s${RESET} │ %-*s │ %-*s │ %-*s │ %-*s │\n" \
-              "$status_width" "$label" "$path_width" "$line" "$date_width" "$mtime" \
-              "$size_width" "$size" "$author_width" "$author"
-          fi
-          first_line=false
-        else
-          if (( msg_width > 0 )); then
-            printf "│ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │\n" \
-              "$status_width" "" "$path_width" "$line" "$date_width" "" "$size_width" "" "$author_width" "" "$msg_width" ""
-          else
-            printf "│ %-*s │ %-*s │ %-*s │ %-*s │ %-*s │\n" \
-              "$status_width" "" "$path_width" "$line" "$date_width" "" "$size_width" "" "$author_width" ""
-          fi
-        fi
-      done <<< "$folded_path"
-    }
-
-    while IFS= read -r line; do
-      local code="${line:0:2}" file="${line:3}"
-      case "$code" in
-        A*|*A) print_row "Added" "$GREEN" "$file" ;;
-        M*|*M) print_row "Modified" "$YELLOW" "$file" ;;
-        D*|*D) print_row "Deleted" "$RED" "$file" ;;
-        ??)    print_row "Untracked" "$CYAN" "$file" ;;
-        *)     print_row "Other" "$GRAY" "$file" ;;
-      esac
-    done <<< "$git_status"
-
-    printf '%*s\n' "$total_width" '' | tr ' ' '─'
-    echo ""
-    return 0
-  fi
-
   echo "${RED}Unknown option:${RESET} $1"
-  echo "Use: ${BOLD}gs${RESET}  or  ${BOLD}gs --table${RESET}"
+  echo "Use: ${BOLD}gs${RESET}  |  ${BOLD}gs --summary${RESET}"
   return 1
 }
-
 
 # ──────────────────────────────────────────────
 # COMMIT
@@ -813,6 +747,20 @@ gs() {
 gc() {
   repo=$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")
   branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+  
+  # If message is provided as argument, use it directly
+  if [[ $# -gt 0 ]]; then
+    local message="$*"
+    echo "${GRAY}Creating commit with message:${RESET} ${YELLOW}$message${RESET}"
+    if git commit -m "$message"; then
+      echo "${GREEN}✅ Commit created successfully on ${BOLD}${branch}${RESET}${GREEN}.${RESET}"
+    else
+      echo "${RED}❌ Commit failed.${RESET}"
+    fi
+    return
+  fi
+  
+  # Interactive mode (original flow)
   date_str=$(date "+%Y-%m-%d %H:%M")
   author="Harsh Kashyap"
   tmp_file=$(mktemp)
@@ -835,6 +783,70 @@ gc() {
   rm -f "$tmp_file"
 }
 
+gcai() {
+  repo=$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")
+  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+  
+  # If message is provided as argument, use it directly
+  if [[ $# -gt 0 ]]; then
+    local message="$*"
+    echo "${GRAY}Creating commit with message:${RESET} ${YELLOW}$message${RESET}"
+    if git commit -m "$message"; then
+      echo "${GREEN}✅ Commit created successfully on ${BOLD}${branch}${RESET}${GREEN}.${RESET}"
+    else
+      echo "${RED}❌ Commit failed.${RESET}"
+    fi
+    return
+  fi
+  
+  # Interactive mode (original flow)
+  date_str=$(date "+%Y-%m-%d %H:%M")
+  author="Harsh Kashyap"
+  tmp_file=$(mktemp)
+
+  # Start spinner in background before generating commit message
+  (
+    while true; do
+      printf "\r🤖 AI magic..." >&2
+      sleep 2
+      printf "\r🤖 Writing summary..." >&2
+      sleep 2
+      printf "\r🤖 Assembling commit message..." >&2
+      sleep 2
+      printf "\r🤖 Polishing commit details, please wait..." >&2
+      sleep 2
+    done
+  ) &
+  _GC_AI_SPINNER_PID=$!
+  
+  # Generate AI commit message from staged changes (OpenAI primary, Gemini fallback via ~/.ai_helper.py)
+  _GC_AI_MSG=$(python3 "$HOME/.ai_helper.py" commitmsg 2>/dev/null)
+  
+  # Stop spinner and clean up
+  kill $_GC_AI_SPINNER_PID 2>/dev/null
+  wait $_GC_AI_SPINNER_PID 2>/dev/null 2>&1
+  printf "\r%*s\r" 80 "" >&2
+
+  # Write commit template to file
+  {
+    echo ""
+    echo "──────────────────────────────"
+    printf "Branch : %s\n" "$branch"
+    printf "Author : %s\n" "$author"
+    printf "Date   : %s\n" "$date_str"
+    echo "──────────────────────────────"
+    echo ""
+    echo "AI-Suggested commit message:"
+    echo "${_GC_AI_MSG:-chore: prepare commit}"
+  } > "$tmp_file"
+
+  ${EDITOR:-vim} "$tmp_file"
+  [[ -s "$tmp_file" ]] && git commit -F "$tmp_file" && \
+    echo "${GREEN}✅ Commit created successfully on ${BOLD}${branch}${RESET}${GREEN}.${RESET}" || \
+    echo "${RED}❌ Commit aborted.${RESET}"
+
+  rm -f "$tmp_file"
+}
 # ──────────────────────────────────────────────
 # LOG
 # ──────────────────────────────────────────────
@@ -909,10 +921,10 @@ gcb() {
   echo ""
   echo "${BOLD}${BLUE}🌱 Git Branch Creator${RESET}"
   echo "──────────────────────────────────────────────"
-  read -rp "Branch type (feature/fix/hotfix/release/other): " type
+  read "type?Branch type (feature/fix/hotfix/release/other): "
   type=$(echo "$type" | tr '[:upper:]' '[:lower:]')
   [[ -z "$type" ]] && type="feature"
-  read -rp "Branch name (e.g. login-ui, api-bug): " name
+  read "name?Branch name (e.g. login-ui, api-bug): "
   [[ -z "$name" ]] && echo "${RED}❌ Branch name cannot be empty.${RESET}" && return 1
   clean_name=$(echo "$name" | tr '[:upper:]' '[:lower:]' | sed 's/ /-/g; s/_/-/g')
   branch=$([[ "$type" == "other" ]] && echo "$clean_name" || echo "${type}/${clean_name}")
@@ -969,7 +981,8 @@ gp() {
   
   echo "──────────────────────────────────────────────"
   read -r "confirm?Proceed with push? (y/N): "
-  [[ "$confirm" =~ ^[Yy]$ ]] || { echo "${RED}❌ Push canceled.${RESET}"; return 1; }
+  # Accept y, Y, yes, Yes, YES, or empty (Enter) as confirmation
+  [[ "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]] || [[ -z "$confirm" ]] || { echo "${RED}❌ Push canceled.${RESET}"; return 1; }
   if git push --set-upstream origin "$branch" --progress; then
     echo "${GREEN}✅ Push complete for:${RESET} ${BOLD}${branch}${RESET}"
   else
@@ -1046,7 +1059,7 @@ gstp() {
   echo "${GRAY}Files:${RESET}"
   git stash show "$stash_ref" --name-only
   echo "──────────────────────────────────────────────"
-  read -rp "Apply and drop this stash? (y/N): " confirm
+  read "confirm?Apply and drop this stash? (y/N): "
   [[ "$confirm" =~ ^[Yy]$ ]] || { echo "${RED}❌ Canceled.${RESET}"; return 1; }
   git stash pop >/dev/null 2>&1 && \
     echo "${GREEN}✅ Restored and dropped:${RESET} ${BOLD}${stash_ref}${RESET}" || \
@@ -1231,7 +1244,12 @@ git-day() {
 
   # Step 5: Show what’s being committed
   echo "📜 Files that will be committed and pushed:"
-  git diff --cached --name-only
+  # Print each file in green
+  git diff --cached --name-only | while IFS= read -r file; do
+    if [ -n "$file" ]; then
+      echo $'\033[0;32m'"$file"$'\033[0m'
+    fi
+  done
   FILE_COUNT=$(git diff --cached --name-only | wc -l | tr -d ' ')
   echo "🧾 Total files: $FILE_COUNT"
   echo ""
@@ -1239,11 +1257,17 @@ git-day() {
   # Step 6: Confirm
   echo -n "👉 Continue with commit & push? (yes/no): "
   read CONFIRM
-  if [[ "$CONFIRM" != "yes" && "$CONFIRM" != "y" ]]; then
-    echo "❌ Cancelled by user."
-    git reset
-    return 0
-  fi
+  # Accepts: y, Y, yes, YES, no, NO, n, N, and Enter (empty) as YES
+  case "${CONFIRM}" in
+    [Yy]|[Yy][Ee][Ss]|[Nn][Oo]|[Nn]|[Yy][Ee][Ss]|"" )
+      # Accept all as YES, proceed!
+      ;;
+    *)
+      echo "❌ Cancelled by user."
+      git reset
+      return 0
+      ;;
+  esac
 
   # Step 7: Build commit message
   DATE=$(date +"%Y-%m-%d")
@@ -2031,6 +2055,248 @@ alias ch='cleanhistory'
 alias hs='historystat'
 
 
+# ──────────────────────────────────────────────
+# DOCKER BUILD WIZARD
+# ──────────────────────────────────────────────
+dockerbuild() {
+  echo ""
+  echo "${BOLD}${BLUE}🐳 Docker Build Wizard${RESET}"
+  echo "──────────────────────────────────────────────"
+  echo "${GRAY}Tip:${RESET} Type ${BOLD}x${RESET}${GRAY} + Enter to skip any optional flag.${RESET}"
+  echo ""
+
+  local tag_input platform_input context_input no_cache_input pull_input build_arg
+  local -a cmd build_arg_flags
+  cmd=("docker" "build")
+
+  read "tag_input?Image tag (-t) e.g. myapp:latest: "
+  if [[ -n "$tag_input" && "${tag_input:l}" != "x" ]]; then
+    cmd+=("-t" "$tag_input")
+  fi
+
+  read "platform_input?Target platform (--platform) e.g. linux/amd64: "
+  if [[ -n "$platform_input" && "${platform_input:l}" != "x" ]]; then
+    cmd+=("--platform" "$platform_input")
+  fi
+
+  echo ""
+  echo "${BOLD}Build arguments (--build-arg):${RESET}"
+  echo "${GRAY}Example:${RESET} NODE_ENV=production"
+  echo "${GRAY}Enter each build arg one at a time. Type ${BOLD}x${RESET}${GRAY} to finish.${RESET}"
+  while true; do
+    read "build_arg?Build arg value: "
+    [[ -z "$build_arg" ]] && continue
+    if [[ "${build_arg:l}" == "x" ]]; then
+      break
+    fi
+    build_arg_flags+=("$build_arg")
+  done
+
+  if (( ${#build_arg_flags[@]} > 0 )); then
+    for arg in "${build_arg_flags[@]}"; do
+      cmd+=("--build-arg" "$arg")
+    done
+  fi
+
+  echo ""
+  read "no_cache_input?Include --no-cache? (y to include, x to skip): "
+  if [[ "$no_cache_input" == [Yy] ]]; then
+    cmd+=("--no-cache")
+  fi
+
+  read "pull_input?Include --pull? (y to include, x to skip): "
+  if [[ "$pull_input" == [Yy] ]]; then
+    cmd+=("--pull")
+  fi
+
+  echo ""
+  read "context_input?Build context path (e.g. .): "
+  if [[ -z "$context_input" || "${context_input:l}" == "x" ]]; then
+    context_input="."
+  fi
+  cmd+=("$context_input")
+
+  local display_cmd=""
+  for part in "${cmd[@]}"; do
+    display_cmd+="$(printf '%q ' "$part")"
+  done
+  display_cmd="${display_cmd% }"
+
+  echo ""
+  echo "${GRAY}Running:${RESET} ${BOLD}${display_cmd}${RESET}"
+  echo ""
+
+  "${cmd[@]}"
+  local exit_code=$?
+
+  if (( exit_code == 0 )); then
+    echo "${GREEN}✅ Docker build completed.${RESET}"
+  else
+    echo "${RED}❌ Docker build failed with exit code ${exit_code}.${RESET}"
+  fi
+
+  return $exit_code
+}
+
+# ──────────────────────────────────────────────
+# DOCKER RUN WIZARD
+# ──────────────────────────────────────────────
+dockerrun() {
+  echo ""
+  echo "${BOLD}${BLUE}🚀 Docker Run Wizard${RESET}"
+  echo "──────────────────────────────────────────────"
+  echo "${GRAY}Tip:${RESET} Type ${BOLD}x${RESET}${GRAY} + Enter to skip any optional flag.${RESET}"
+  echo ""
+
+  # Check if docker is available
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "${RED}❌ Docker is not installed or not in PATH.${RESET}"
+    return 1
+  fi
+
+  # ────────────── List Docker Images ──────────────
+  echo "${BOLD}Available Docker Images:${RESET}"
+  echo "──────────────────────────────────────────────"
+  local images
+  images=($(docker images --format "{{.Repository}}:{{.Tag}}" 2>/dev/null))
+  
+  if (( ${#images[@]} == 0 )); then
+    echo "${YELLOW}⚠️  No Docker images found.${RESET}"
+    echo "${GRAY}You can build an image first using ${BOLD}dockerbuild${RESET}${GRAY}.${RESET}"
+    return 1
+  fi
+
+  local i=1
+  local -a image_list
+  for img in "${images[@]}"; do
+    printf "%2d. %s\n" "$i" "$img"
+    image_list[i]="$img"
+    ((i++))
+  done
+
+  echo ""
+  read "image_choice?Select image number: "
+  
+  if [[ -z "$image_choice" || "${image_choice:l}" == "x" ]]; then
+    echo "${YELLOW}❌ Operation canceled.${RESET}"
+    return 1
+  fi
+
+  if ! [[ "$image_choice" =~ ^[0-9]+$ ]] || (( image_choice < 1 || image_choice > ${#images[@]} )); then
+    echo "${RED}❌ Invalid selection.${RESET}"
+    return 1
+  fi
+
+  local selected_image="${image_list[image_choice]}"
+  echo "${GREEN}✅ Selected:${RESET} ${BOLD}${selected_image}${RESET}"
+  echo ""
+
+  # ────────────── Build Command ──────────────
+  local -a cmd
+  cmd=("docker" "run")
+
+  # Detached mode
+  read "detached_input?Run in detached mode (-d)? (y to include, x to skip): "
+  if [[ "$detached_input" == [Yy] ]]; then
+    cmd+=("-d")
+  fi
+
+  # Container name
+  read "name_input?Container name (--name) e.g. myapp: "
+  if [[ -n "$name_input" && "${name_input:l}" != "x" ]]; then
+    cmd+=("--name" "$name_input")
+  fi
+
+  # Port mappings
+  echo ""
+  echo "${BOLD}Port mappings (-p):${RESET}"
+  echo "${GRAY}Example:${RESET} 8080:80"
+  echo "${GRAY}Enter each port mapping one at a time. Type ${BOLD}x${RESET}${GRAY} to finish.${RESET}"
+  local -a port_mappings
+  while true; do
+    read "port_input?Port mapping (host:container): "
+    [[ -z "$port_input" ]] && continue
+    if [[ "${port_input:l}" == "x" ]]; then
+      break
+    fi
+    port_mappings+=("$port_input")
+  done
+
+  if (( ${#port_mappings[@]} > 0 )); then
+    for port in "${port_mappings[@]}"; do
+      cmd+=("-p" "$port")
+    done
+  fi
+
+  # Environment variables
+  echo ""
+  echo "${BOLD}Environment variables (-e):${RESET}"
+  echo "${GRAY}Example:${RESET} NODE_ENV=production"
+  echo "${GRAY}Enter each env var one at a time. Type ${BOLD}x${RESET}${GRAY} to finish.${RESET}"
+  local -a env_vars
+  while true; do
+    read "env_input?Environment variable (KEY=VALUE): "
+    [[ -z "$env_input" ]] && continue
+    if [[ "${env_input:l}" == "x" ]]; then
+      break
+    fi
+    env_vars+=("$env_input")
+  done
+
+  if (( ${#env_vars[@]} > 0 )); then
+    for env in "${env_vars[@]}"; do
+      cmd+=("-e" "$env")
+    done
+  fi
+
+  # Volume mounts
+  echo ""
+  echo "${BOLD}Volume mounts (-v):${RESET}"
+  echo "${GRAY}Example:${RESET} $(pwd):/app"
+  echo "${GRAY}Enter each volume mount one at a time. Type ${BOLD}x${RESET}${GRAY} to finish.${RESET}"
+  local -a volumes
+  while true; do
+    read "volume_input?Volume mount (host:container): "
+    [[ -z "$volume_input" ]] && continue
+    if [[ "${volume_input:l}" == "x" ]]; then
+      break
+    fi
+    volumes+=("$volume_input")
+  done
+
+  if (( ${#volumes[@]} > 0 )); then
+    for vol in "${volumes[@]}"; do
+      cmd+=("-v" "$vol")
+    done
+  fi
+
+  # Add the selected image
+  cmd+=("$selected_image")
+
+  # ────────────── Display and Run ──────────────
+  local display_cmd=""
+  for part in "${cmd[@]}"; do
+    display_cmd+="$(printf '%q ' "$part")"
+  done
+  display_cmd="${display_cmd% }"
+
+  echo ""
+  echo "${GRAY}Running:${RESET} ${BOLD}${display_cmd}${RESET}"
+  echo ""
+
+  "${cmd[@]}"
+  local exit_code=$?
+
+  if (( exit_code == 0 )); then
+    echo "${GREEN}✅ Docker container started successfully.${RESET}"
+  else
+    echo "${RED}❌ Docker run failed with exit code ${exit_code}.${RESET}"
+  fi
+
+  return $exit_code
+}
+
+
 # =============================================================================
 # COMPREHENSIVE HELP SYSTEM FOR ALL COMMANDS
 # =============================================================================
@@ -2080,6 +2346,9 @@ help() {
         "aws"|"cloud"|"ec2"|"s3")
             help_aws
             ;;
+        "docker"|"container")
+            help_docker
+            ;;
 
         *)
             help_specific_command "$1"
@@ -2104,6 +2373,7 @@ help_main_menu() {
     echo "  ${fg[green]}help utils${reset_color}      - Utility functions"
     echo "  ${fg[green]}help workspace${reset_color}  - Workspace setup commands"
     echo "  ${fg[green]}help aws${reset_color}        - AWS CLI & Cloud commands"
+    echo "  ${fg[green]}help docker${reset_color}     - Docker build & run wizards"
     echo ""
     echo "${fg[yellow]}🔍 QUICK ACCESS:${reset_color}"
     echo "  ${fg[green]}help all${reset_color}        - Show ALL commands (long list)"
@@ -2128,6 +2398,9 @@ help_navigation() {
     echo "  ${fg[green]}....${reset_color}            cd ../../..              ${fg[blue]}# Go up three directories${reset_color}"
     echo "  ${fg[green]}~${reset_color}               cd ~                     ${fg[blue]}# Go to home directory${reset_color}"
     echo "  ${fg[green]}-${reset_color}               cd -                     ${fg[blue]}# Go to previous directory${reset_color}"
+    echo "  ${fg[green]}back${reset_color}            cd -                     ${fg[blue]}# Return to previous directory${reset_color}"
+    echo "  ${fg[green]}up${reset_color}              cd ..                    ${fg[blue]}# Move up one level${reset_color}"
+    echo "  ${fg[green]}whereami${reset_color}        pwd                      ${fg[blue]}# Show current directory${reset_color}"
     echo ""
     echo "${fg[yellow]}🏠 QUICK LOCATIONS:${reset_color}"
     echo "  ${fg[green]}workspace${reset_color}       cd ~/workspace && ls     ${fg[blue]}# Go to workspace${reset_color}"
@@ -2136,6 +2409,8 @@ help_navigation() {
     echo "  ${fg[green]}documents${reset_color}       cd ~/Documents && ls     ${fg[blue]}# Go to Documents${reset_color}"
     echo "  ${fg[green]}downloads${reset_color}       cd ~/Downloads && ls     ${fg[blue]}# Go to Downloads${reset_color}"
     echo "  ${fg[green]}down${reset_color}            cd ~/Downloads           ${fg[blue]}# Short for downloads${reset_color}"
+    echo "  ${fg[green]}proj${reset_color}            cd ~/Projects           ${fg[blue]}# Go to Projects${reset_color}"
+    echo "  ${fg[green]}dl${reset_color}              cd ~/Projects/Dennis Labs ${fg[blue]}# Go to Dennis Labs${reset_color}"
     echo ""
     echo "${fg[yellow]}📚 DIRECTORY STACK:${reset_color}"
     echo "  ${fg[green]}d${reset_color}               dirs -v                  ${fg[blue]}# Show directory stack${reset_color}"
@@ -2143,14 +2418,30 @@ help_navigation() {
     echo "  ${fg[green]}2${reset_color}               cd -2                    ${fg[blue]}# Jump to directory #2${reset_color}"
     echo "  ${fg[green]}3${reset_color}               cd -3                    ${fg[blue]}# Jump to directory #3${reset_color}"
     echo ""
+    echo "${fg[yellow]}🔍 SMART NAVIGATION:${reset_color}"
+    echo "  ${fg[green]}root${reset_color}            cd to git root           ${fg[blue]}# Jump to git repository root${reset_color}"
+    echo "  ${fg[green]}goup <folder>${reset_color}   find folder upward       ${fg[blue]}# Find and move to folder${reset_color}"
+    echo "  ${fg[green]}ltree${reset_color}           tree with colors         ${fg[blue]}# Show directory tree${reset_color}"
+    echo ""
     echo "${fg[yellow]}🛠️  DIRECTORY FUNCTIONS:${reset_color}"
     echo "  ${fg[green]}mkcd <dir>${reset_color}      mkdir -p dir && cd dir   ${fg[blue]}# Create and enter directory${reset_color}"
+    echo ""
+    echo "${fg[yellow]}🌍 ENVIRONMENT & SYSTEM:${reset_color}"
+    echo "  ${fg[green]}env${reset_color}             env | sort | grep        ${fg[blue]}# Show environment variables${reset_color}"
+    echo "  ${fg[green]}path${reset_color}            echo PATH entries         ${fg[blue]}# Show PATH components${reset_color}"
+    echo "  ${fg[green]}aliases${reset_color}         alias | grep             ${fg[blue]}# Show all aliases${reset_color}"
+    echo "  ${fg[green]}reload${reset_color}          source ~/.zshrc          ${fg[blue]}# Reload shell configuration${reset_color}"
+    echo "  ${fg[green]}whereami${reset_color}        pwd                      ${fg[blue]}# Show current location${reset_color}"
     echo ""
     echo "${fg[blue]}💡 Examples:${reset_color}"
     echo "  mkcd project/src/components    ${fg[gray]}# Creates nested dirs and enters${reset_color}"
     echo "  ws                             ${fg[gray]}# Quick jump to workspace${reset_color}"
     echo "  d                              ${fg[gray]}# See recent directories${reset_color}"
     echo "  1                              ${fg[gray]}# Jump to most recent directory${reset_color}"
+    echo "  root                           ${fg[gray]}# Jump to git repository root${reset_color}"
+    echo "  goup src                       ${fg[gray]}# Find 'src' folder upward${reset_color}"
+    echo "  env                            ${fg[gray]}# Show environment variables${reset_color}"
+    echo "  reload                        ${fg[gray]}# Reload shell configuration${reset_color}"
 }
 
 # Git Help
@@ -2329,6 +2620,72 @@ help_aws() {
     echo "  ec2stats i-0f364c56afed34fd1 us-west-1 ${fg[gray]}# Get CPU/network stats${reset_color}"
     echo "  aws ec2 stop-instances --instance-ids i-0f364c56afed34fd1 ${fg[gray]}# Stop instance${reset_color}"
     echo "  aws s3 sync ./build s3://my-site-bucket ${fg[gray]}# Deploy static site${reset_color}"
+}
+
+# Docker Help
+help_docker() {
+    echo "🐳 ${fg[cyan]}DOCKER BUILD & RUN WIZARDS${reset_color}"
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo ""
+    echo "${fg[yellow]}🔨 BUILD IMAGES:${reset_color}"
+    echo "  ${fg[green]}dockerbuild${reset_color}                    ${fg[blue]}# Interactive Docker build wizard${reset_color}"
+    echo ""
+    echo "${fg[blue]}Features:${reset_color}"
+    echo "  • Prompts for image tag (-t)"
+    echo "  • Platform selection (--platform)"
+    echo "  • Build arguments (--build-arg), multiple supported"
+    echo "  • Optional --no-cache flag"
+    echo "  • Optional --pull flag"
+    echo "  • Build context path"
+    echo "  • Shows full command before execution"
+    echo "  • Type ${fg[yellow]}x${reset_color} + Enter to skip any optional flag"
+    echo ""
+    echo "${fg[blue]}💡 Example:${reset_color}"
+    echo "  dockerbuild"
+    echo "  # Follow prompts:"
+    echo "  # Tag: myapp:latest"
+    echo "  # Platform: linux/amd64"
+    echo "  # Build arg: NODE_ENV=production"
+    echo "  # Build arg: x (to finish)"
+    echo "  # No-cache: y"
+    echo "  # Pull: x (skip)"
+    echo "  # Context: ."
+    echo ""
+    echo "${fg[yellow]}🚀 RUN CONTAINERS:${reset_color}"
+    echo "  ${fg[green]}dockerrun${reset_color}                       ${fg[blue]}# Interactive Docker run wizard${reset_color}"
+    echo ""
+    echo "${fg[blue]}Features:${reset_color}"
+    echo "  • Lists all available Docker images"
+    echo "  • Select image by number"
+    echo "  • Detached mode option (-d)"
+    echo "  • Container name (--name)"
+    echo "  • Port mappings (-p), multiple supported"
+    echo "  • Environment variables (-e), multiple supported"
+    echo "  • Volume mounts (-v), multiple supported"
+    echo "  • Shows full command before execution"
+    echo "  • Type ${fg[yellow]}x${reset_color} + Enter to skip any optional flag"
+    echo ""
+    echo "${fg[blue]}💡 Example:${reset_color}"
+    echo "  dockerrun"
+    echo "  # Select image: 1 (myapp:latest)"
+    echo "  # Detached: y"
+    echo "  # Name: myapp"
+    echo "  # Port: 8080:80"
+    echo "  # Port: x (to finish)"
+    echo "  # Env var: NODE_ENV=production"
+    echo "  # Env var: x (to finish)"
+    echo "  # Volume: \$(pwd):/app"
+    echo "  # Volume: x (to finish)"
+    echo ""
+    echo "${fg[yellow]}📝 TIPS:${reset_color}"
+    echo "  • Use ${fg[yellow]}x${reset_color} to skip optional flags"
+    echo "  • Multiple build args, ports, env vars, and volumes are supported"
+    echo "  • Commands are displayed before execution for verification"
+    echo "  • Both wizards provide examples for each input"
+    echo ""
+    echo "${fg[blue]}💡 Quick Help:${reset_color}"
+    echo "  help dockerbuild              ${fg[gray]}# Detailed help for dockerbuild${reset_color}"
+    echo "  help dockerrun                ${fg[gray]}# Detailed help for dockerrun${reset_color}"
 }
 
 
@@ -2545,37 +2902,118 @@ help_all_commands() {
     echo ""
     
     # Navigation
-    echo "${fg[cyan]}🧭 NAVIGATION:${reset_color} .. ... .... ~ - workspace ws desktop documents downloads down d 1 2 3 mkcd"
+    echo "${fg[cyan]}🧭 NAVIGATION:${reset_color}"
+    echo "   .. ... .... ~ - back up whereami root goup ltree mkcd"
+    echo "   d 1 2 3 (directory stack navigation)"
+    echo ""
     
     # Git  
-    echo "${fg[cyan]}🔀 GIT:${reset_color} g ga gaa gc gca gco gcb gs gss gd gds gl gll gp gpl gb gm gf gst gstp gundo greset gclean gtree"
+    echo "${fg[cyan]}🔀 GIT:${reset_color}"
+    echo "   Status & Info: gs (enhanced status with --table option) gb (branches) gl (log) gtree"
+    echo "   Changes: ga (interactive add) gc (commit) gd (diff) gst (stash) gstp (stash pop)"
+    echo "   Remote: gp (push with preview) gpl (pull) gcb (create branch)"
+    echo "   Special: git-day (daily commit with tagging)"
+    echo "   Note: gc 'message' for quick commit, gc for interactive mode"
+    echo ""
     
     # Files
-    echo "${fg[cyan]}📁 FILES:${reset_color} ls ll la l lh lt ltr lsize cp mv rm mkdir rmdir sizes biggest tree cat v vi nano preview cpcontent cppath paste finder extract backup"
+    echo "${fg[cyan]}📁 FILES:${reset_color}"
+    echo "   List: ls ll la l lh lt ltr lsize ltree"
+    echo "   Operations: cp mv rm mkdir rmdir"
+    echo "   Info: sizes biggest tree df du"
+    echo "   View/Edit: cat v vi nano preview finder"
+    echo "   Clipboard: cpcontent cppath paste"
+    echo "   Archives: extract backup"
+    echo ""
     
     # Search
-    echo "${fg[cyan]}🔍 SEARCH:${reset_color} grep fgrep egrep findfile finddir findin h hgrep psg"
+    echo "${fg[cyan]}🔍 SEARCH:${reset_color}"
+    echo "   Text: grep fgrep egrep h hgrep"
+    echo "   Files: findfile finddir findin"
+    echo "   Process: psg pname port"
+    echo ""
     
     # Process
-    echo "${fg[cyan]}⚙️ PROCESS:${reset_color} processes pname port kpid kname kport fkill ptop top htop pscpu psmem myps top10 mem10"
+    echo "${fg[cyan]}⚙️ PROCESS:${reset_color}"
+    echo "   View: processes ptop top htop pscpu psmem myps top10 mem10"
+    echo "   Kill: kpid kname kport fkill (force kill)"
+    echo "   Search: pname port"
+    echo ""
     
     # System
-    echo "${fg[cyan]}🖥️ SYSTEM:${reset_color} df du sizes biggest sysinfo battery temp env path aliases reload ports"
+    echo "${fg[cyan]}🖥️ SYSTEM:${reset_color}"
+    echo "   Disk: df du sizes biggest"
+    echo "   Info: sysinfo battery temp"
+    echo "   Config: env path aliases reload"
+    echo "   Network: ports"
+    echo ""
     
     # Network
-    echo "${fg[cyan]}🌐 NETWORK:${reset_color} ping myip localip wifi speedtest"
+    echo "${fg[cyan]}🌐 NETWORK:${reset_color}"
+    echo "   Info: ping myip localip wifi speedtest"
+    echo "   SSH: connectdietnerd connectdietnerdstaging connectwirelessnerd"
+    echo ""
     
     # History
-    echo "${fg[cyan]}📚 HISTORY:${reset_color} vh viewhistory sh searchhistory ch cleanhistory hs historystat"
+    echo "${fg[cyan]}📚 HISTORY:${reset_color}"
+    echo "   View: vh (viewhistory) hs (historystat)"
+    echo "   Search: sh (searchhistory) - supports -path -time -date options"
+    echo "   Manage: ch (cleanhistory)"
+    echo ""
+    
+    # AI Helpers
+    echo "${fg[cyan]}🤖 AI HELPERS:${reset_color}"
+    echo "   aiask <question>           - Ask AI about terminal/dev topics"
+    echo "   aidebug <error>            - Debug terminal errors with AI"
+    echo "   aihelp <command>           - Execute & analyze command with AI"
+    echo "   aiaskzshrc <question>      - Get personalized command recommendations"
+    echo "   showme <cmd>               - Show definition of alias/function (formatted)"
+    echo ""
     
     # Utils
-    echo "${fg[cyan]}🛠️ UTILS:${reset_color} extract weather qr note viewnotes backup vimrc zshrc xcode"
-    
-    # Workspace
-    echo "${fg[cyan]}🚀 WORKSPACE:${reset_color} sss gobase gomodem gocn gocps gocpt gocsb gobuild gologs gorun golibs gol1c goout goasc gottcn gopharos"
-    
+    echo "${fg[cyan]}🛠️ UTILS:${reset_color}"
+    echo "   Archives: extract"
+    echo "   Info: weather qr"
+    echo "   Notes: note viewnotes"
+    echo "   Backup: backup"
+    echo "   Config: vimrc zshrc xcode"
     echo ""
-    echo "${fg[blue]}💡 Pro tip: Use 'help <command>' for specific help on any command!${reset_color}"
+    
+    # AWS/Cloud
+    echo "${fg[cyan]}☁️  AWS/CLOUD:${reset_color}"
+    echo "   ec2list <region>           - List EC2 instances"
+    echo "   ec2stats <id> <region>     - Get EC2 performance metrics"
+    echo ""
+    
+    # Docker
+    echo "${fg[cyan]}🐳 DOCKER:${reset_color}"
+    echo "   dockerbuild                - Interactive Docker build wizard"
+    echo "   dockerrun                  - Interactive Docker run wizard"
+    echo ""
+    
+    # Project/Development
+    echo "${fg[cyan]}💻 PROJECT:${reset_color}"
+    echo "   Navigation: proj dl down activate"
+    echo "   Run: runbackend"
+    echo ""
+    
+    # Help System
+    echo "${fg[cyan]}❓ HELP:${reset_color}"
+    echo "   help                       - Main help menu"
+    echo "   help all                   - This comprehensive list"
+    echo "   help <category>            - Category help (nav, git, files, etc.)"
+    echo "   help <command>             - Specific command help"
+    echo "   commands                   - Alias for 'help all'"
+    echo ""
+    
+    echo "${fg[blue]}💡 Pro tips:${reset_color}"
+    echo "   • Use 'showme <command>' to see any alias/function definition"
+    echo "   • Use 'aiaskzshrc <question>' for personalized command recommendations"
+    echo "   • Use 'gs --table' for detailed git status with file info"
+    echo "   • Use 'ga' for interactive file staging"
+    echo "   • Use 'gc \"message\"' for quick commits, 'gc' for interactive mode"
+    echo "   • Use 'gp' with Enter, y, yes for quick push confirmation"
+    echo ""
 }
 
 # Help for specific commands
@@ -2632,6 +3070,35 @@ help_specific_command() {
             esac
             ;;
             
+        "gc")
+            echo "${fg[cyan]}🔀 GIT COMMIT: $cmd${reset_color}"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "${fg[blue]}Quick Commit:${reset_color}"
+            echo "  gc 'Fix the bug'        ${fg[gray]}# Quick commit with message${reset_color}"
+            echo "  gc 'Add new feature'    ${fg[gray]}# Commit with custom message${reset_color}"
+            echo ""
+            echo "${fg[blue]}Interactive Mode:${reset_color}"
+            echo "  gc                      ${fg[gray]}# Opens editor for detailed commit message${reset_color}"
+            echo ""
+            echo "${fg[blue]}💡 Pro tip:${reset_color} Use quotes for multi-word messages!"
+            ;;
+            
+        "gp")
+            echo "${fg[cyan]}⬆️  GIT PUSH: $cmd${reset_color}"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "${fg[blue]}Enhanced Confirmation:${reset_color}"
+            echo "  Accepts: y, Y, yes, Yes, YES, or Enter (empty)"
+            echo "  Rejects: n, N, no, No, NO, or any other input"
+            echo ""
+            echo "${fg[blue]}Features:${reset_color}"
+            echo "  • Shows repository, branch, and upstream info"
+            echo "  • Displays sync status (ahead/behind)"
+            echo "  • Lists files being pushed"
+            echo "  • Interactive confirmation with multiple input options"
+            echo ""
+            echo "${fg[blue]}💡 Pro tip:${reset_color} Just press Enter to confirm quickly!"
+            ;;
+            
         "searchhistory"|"sh")
             echo "${fg[cyan]}🔍 SEARCH COMMAND HISTORY${reset_color}"
             echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -2650,6 +3117,81 @@ help_specific_command() {
             echo "  sh -time 14:30         ${fg[gray]}# Commands at 2:30 PM${reset_color}"
             echo "  sh -date today         ${fg[gray]}# Today's commands${reset_color}"
             echo "  sh -date 2024-01-15    ${fg[gray]}# Specific date${reset_color}"
+            ;;
+            
+        "dockerbuild")
+            echo "${fg[cyan]}🔨 DOCKER BUILD WIZARD${reset_color}"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "${fg[blue]}Interactive Docker build wizard that guides you through all build options.${reset_color}"
+            echo ""
+            echo "${fg[blue]}Usage:${reset_color} dockerbuild"
+            echo ""
+            echo "${fg[yellow]}Prompts for:${reset_color}"
+            echo "  1. Image tag (-t)              ${fg[gray]}# e.g. myapp:latest${reset_color}"
+            echo "  2. Target platform (--platform) ${fg[gray]}# e.g. linux/amd64${reset_color}"
+            echo "  3. Build arguments (--build-arg) ${fg[gray]}# Multiple allowed, e.g. NODE_ENV=production${reset_color}"
+            echo "  4. --no-cache flag            ${fg[gray]}# y to include, x to skip${reset_color}"
+            echo "  5. --pull flag                ${fg[gray]}# y to include, x to skip${reset_color}"
+            echo "  6. Build context path         ${fg[gray]}# e.g. . (current directory)${reset_color}"
+            echo ""
+            echo "${fg[yellow]}Features:${reset_color}"
+            echo "  • Type ${fg[green]}x${reset_color} + Enter to skip any optional flag"
+            echo "  • Multiple build arguments supported (enter one at a time)"
+            echo "  • Shows full command before execution"
+            echo "  • Examples provided for each input"
+            echo ""
+            echo "${fg[blue]}💡 Example Session:${reset_color}"
+            echo "  \$ dockerbuild"
+            echo "  Image tag (-t) e.g. myapp:latest: ${fg[gray]}myapp:latest${reset_color}"
+            echo "  Target platform (--platform) e.g. linux/amd64: ${fg[gray]}linux/amd64${reset_color}"
+            echo "  Build arg value: ${fg[gray]}NODE_ENV=production${reset_color}"
+            echo "  Build arg value: ${fg[gray]}x${reset_color}"
+            echo "  Include --no-cache? (y to include, x to skip): ${fg[gray]}y${reset_color}"
+            echo "  Include --pull? (y to include, x to skip): ${fg[gray]}x${reset_color}"
+            echo "  Build context path (e.g. .): ${fg[gray]}.${reset_color}"
+            echo ""
+            echo "  ${fg[gray]}Running: docker build -t myapp:latest --platform linux/amd64 --build-arg NODE_ENV=production --no-cache .${reset_color}"
+            ;;
+            
+        "dockerrun")
+            echo "${fg[cyan]}🚀 DOCKER RUN WIZARD${reset_color}"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "${fg[blue]}Interactive Docker run wizard that lists images and guides you through run options.${reset_color}"
+            echo ""
+            echo "${fg[blue]}Usage:${reset_color} dockerrun"
+            echo ""
+            echo "${fg[yellow]}Process:${reset_color}"
+            echo "  1. Lists all available Docker images"
+            echo "  2. Select image by number"
+            echo "  3. Prompts for run options:"
+            echo "     • Detached mode (-d)           ${fg[gray]}# y to include, x to skip${reset_color}"
+            echo "     • Container name (--name)      ${fg[gray]}# e.g. myapp${reset_color}"
+            echo "     • Port mappings (-p)           ${fg[gray]}# Multiple allowed, e.g. 8080:80${reset_color}"
+            echo "     • Environment variables (-e)   ${fg[gray]}# Multiple allowed, e.g. NODE_ENV=production${reset_color}"
+            echo "     • Volume mounts (-v)           ${fg[gray]}# Multiple allowed, e.g. \$(pwd):/app${reset_color}"
+            echo ""
+            echo "${fg[yellow]}Features:${reset_color}"
+            echo "  • Type ${fg[green]}x${reset_color} + Enter to skip any optional flag"
+            echo "  • Multiple ports, env vars, and volumes supported"
+            echo "  • Shows full command before execution"
+            echo "  • Examples provided for each input"
+            echo ""
+            echo "${fg[blue]}💡 Example Session:${reset_color}"
+            echo "  \$ dockerrun"
+            echo "  Available Docker Images:"
+            echo "   1. myapp:latest"
+            echo "   2. nginx:alpine"
+            echo "  Select image number: ${fg[gray]}1${reset_color}"
+            echo "  Run in detached mode (-d)? (y to include, x to skip): ${fg[gray]}y${reset_color}"
+            echo "  Container name (--name) e.g. myapp: ${fg[gray]}myapp${reset_color}"
+            echo "  Port mapping (host:container): ${fg[gray]}8080:80${reset_color}"
+            echo "  Port mapping (host:container): ${fg[gray]}x${reset_color}"
+            echo "  Environment variable (KEY=VALUE): ${fg[gray]}NODE_ENV=production${reset_color}"
+            echo "  Environment variable (KEY=VALUE): ${fg[gray]}x${reset_color}"
+            echo "  Volume mount (host:container): ${fg[gray]}\$(pwd):/app${reset_color}"
+            echo "  Volume mount (host:container): ${fg[gray]}x${reset_color}"
+            echo ""
+            echo "  ${fg[gray]}Running: docker run -d --name myapp -p 8080:80 -e NODE_ENV=production -v \$(pwd):/app myapp:latest${reset_color}"
             ;;
             
         "sss")
@@ -2931,10 +3473,10 @@ except Exception:
     _RICH_AVAILABLE = False
 
 GEMINI_MODEL = "gemini-2.5-flash"
-client = genai.Client(api_key="TestKey")
+client = genai.Client(api_key="API_KEY")
 OPENAI_DEFAULT_KEY = os.environ.get(
     "OPENAI_API_KEY",
-    "TestKey",
+    "API_KEY",
 )
 
 class TerminalAI:
