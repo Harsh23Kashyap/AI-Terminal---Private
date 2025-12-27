@@ -22,7 +22,7 @@ export LC_CTYPE="en_US.UTF-8"
 export PATH=$HOME/.gem/bin:$PATH
 export PATH="$PATH":"$HOME/.pub-cache/bin"
 export PATH=$HOME/development/flutter/bin:$PATH
-export OPENAI_API_KEY="API_KEY"
+export OPENAI_API_KEY="sk-abc"
 
 # Enable colors
 export CLICOLOR=1
@@ -847,6 +847,80 @@ gcai() {
 
   rm -f "$tmp_file"
 }
+
+# ──────────────────────────────────────────────
+# COMMIT AMEND (AI-POWERED)
+# ──────────────────────────────────────────────
+gcaai() {
+  repo=$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")
+  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+  
+  # Check if there's a previous commit to amend
+  if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+    echo "${RED}❌ No previous commit found to amend.${RESET}"
+    echo "${GRAY}Use ${BOLD}gcai${RESET}${GRAY} to create the first commit.${RESET}"
+    return 1
+  fi
+  
+  # Stage all files
+  echo "${GRAY}Staging all changes...${RESET}"
+  git add -A
+  
+  # Check if there are any changes to commit
+  if git diff --cached --quiet 2>/dev/null && git diff --quiet 2>/dev/null; then
+    echo "${YELLOW}⚠️  No changes to amend.${RESET}"
+    return 0
+  fi
+  
+  # Interactive mode with AI
+  date_str=$(date "+%Y-%m-%d %H:%M")
+  author="Harsh Kashyap"
+  tmp_file=$(mktemp)
+
+  # Start spinner in background before generating commit message
+  (
+    while true; do
+      printf "\r🤖 AI magic..." >&2
+      sleep 2
+      printf "\r🤖 Writing summary..." >&2
+      sleep 2
+      printf "\r🤖 Assembling commit message..." >&2
+      sleep 2
+      printf "\r🤖 Polishing commit details, please wait..." >&2
+      sleep 2
+    done
+  ) &
+  _GCA_AI_SPINNER_PID=$!
+  
+  # Generate AI commit message from staged changes (OpenAI primary, Gemini fallback via ~/.ai_helper.py)
+  _GCA_AI_MSG=$(python3 "$HOME/.ai_helper.py" commitmsg 2>/dev/null)
+  
+  # Stop spinner and clean up
+  kill $_GCA_AI_SPINNER_PID 2>/dev/null
+  wait $_GCA_AI_SPINNER_PID 2>/dev/null 2>&1
+  printf "\r%*s\r" 80 "" >&2
+
+  # Write commit template to file
+  {
+    echo ""
+    echo "──────────────────────────────"
+    printf "Branch : %s\n" "$branch"
+    printf "Author : %s\n" "$author"
+    printf "Date   : %s\n" "$date_str"
+    echo "──────────────────────────────"
+    echo ""
+    echo "AI-Suggested commit message (will amend previous commit):"
+    echo "${_GCA_AI_MSG:-chore: update commit}"
+  } > "$tmp_file"
+
+  ${EDITOR:-vim} "$tmp_file"
+  [[ -s "$tmp_file" ]] && git commit --amend -F "$tmp_file" && \
+    echo "${GREEN}✅ Commit amended successfully on ${BOLD}${branch}${RESET}${GREEN}.${RESET}" || \
+    echo "${RED}❌ Commit amend aborted.${RESET}"
+
+  rm -f "$tmp_file"
+}
+
 # ──────────────────────────────────────────────
 # LOG
 # ──────────────────────────────────────────────
@@ -1078,7 +1152,9 @@ ga() {
     return 1
   fi
 
-  repo=$(basename "$(git rev-parse --show-toplevel)")
+  local git_root
+  git_root=$(git rev-parse --show-toplevel)
+  repo=$(basename "$git_root")
   branch=$(git rev-parse --abbrev-ref HEAD)
 
   # ────────────── Handle Direct Args ──────────────
@@ -1106,13 +1182,14 @@ ga() {
   echo "${BOLD}${BLUE}${repo}${RESET} • Branch: ${YELLOW}${branch}${RESET}"
   echo "──────────────────────────────────────────────"
   echo "${BOLD}Select files to stage:${RESET}"
-  echo "${GRAY}• Numbers: 1 3 5 (individual files)${RESET}"
-  echo "${GRAY}• Ranges: 1-5 (files 1 through 5)${RESET}"
-  echo "${GRAY}• All: . (stage everything)${RESET}"
+  echo "${GRAY}• Numbers: 1 3 5${RESET}"
+  echo "${GRAY}• Ranges: 1-5${RESET}"
+  echo "${GRAY}• Commas: 1,2-5,7-9${RESET}"
+  echo "${GRAY}• All: .${RESET}"
   echo "${GRAY}• Cancel: x${RESET}"
   echo ""
 
-  # Helper function to process each file line
+  # helper to render each line
   _process_file_line() {
     local line="$1" i="$2"
     local code file icon color status_text
@@ -1141,7 +1218,7 @@ ga() {
   printf "${BOLD}${CYAN}🪶 Enter selection:${RESET} "
   read -r selection
 
-  # ────────────── Handle selection ──────────────
+  # ────────────── Handle quick options ──────────────
   case "$selection" in
     x|q)
       echo "${YELLOW}❌ Operation canceled.${RESET}"
@@ -1154,16 +1231,16 @@ ga() {
       ;;
   esac
 
+  # ────────────── Parse comma + space + range selection ──────────────
   local -a to_add=()
-  # Handle space-separated numbers
-  for num in ${=selection}; do
+  local normalized="${selection//,/ }"
+
+  for num in ${=normalized}; do
     if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#files[@]} )); then
       to_add+=("${files[num]}")
     elif [[ "$num" =~ ^[0-9]+-[0-9]+$ ]]; then
-      # Handle ranges like "1-5"
-      local start end
-      start="${num%-*}"
-      end="${num#*-}"
+      local start="${num%-*}"
+      local end="${num#*-}"
       if (( start >= 1 && end <= ${#files[@]} && start <= end )); then
         for ((j=start; j<=end; j++)); do
           to_add+=("${files[j]}")
@@ -1181,13 +1258,206 @@ ga() {
   echo ""
   echo "${GRAY}Adding selected files...${RESET}"
   for f in "${to_add[@]}"; do
-    git add "$f" 2>/dev/null \
+    git -C "$git_root" add "$f" 2>/dev/null \
       && echo "  ${GREEN}+${RESET} $f" \
       || echo "  ${RED}×${RESET} $f"
   done
+
   echo ""
   echo "${GREEN}✅ Staging complete.${RESET}"
 }
+
+#Git - reset
+gr () {
+        local mode="$1" repo branch selection
+        local -a files
+
+        # Detect alias calls
+        case "$0" in
+                grs) mode="soft" ;;
+                grh) mode="hard" ;;
+                grm) mode="mixed" ;;
+        esac
+
+        if ! git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+                echo "${RED}❌ Not inside a Git repository.${RESET}"
+                return 1
+        fi
+
+        repo=$(basename "$(git rev-parse --show-toplevel)")
+        branch=$(git rev-parse --abbrev-ref HEAD)
+
+        # If mode not supplied → ask user interactively
+        if [[ -z "$mode" ]]; then
+                echo ""
+                echo "${BOLD}${BLUE}${repo}${RESET} • Branch: ${YELLOW}${branch}${RESET}"
+                echo "──────────────────────────────────────────────"
+                echo "${BOLD}Choose reset type:${RESET}"
+                echo "${GRAY}• 1 = soft   → keep staged changes${RESET}"
+                echo "${GRAY}• 2 = mixed  → unstage but keep files (DEFAULT)${RESET}"
+                echo "${GRAY}• 3 = hard   → discard all changes${RESET}"
+                echo ""
+                printf "${BOLD}${CYAN}🪶 Type (soft/mixed/hard) [Enter = mixed]: ${RESET}"
+
+                local mode_input
+                read -r mode_input
+                mode_input="$(echo "$mode_input" | tr '[:upper:]' '[:lower:]')"
+
+                if [[ -z "$mode_input" ]]; then
+                        mode="mixed"
+                elif [[ "$mode_input" =~ ^(1|s|so|sof|soft)$ ]]; then
+                        mode="soft"
+                elif [[ "$mode_input" =~ ^(2|m|mi|mix|mixed)$ ]]; then
+                        mode="mixed"
+                elif [[ "$mode_input" =~ ^(3|h|ha|har|hard)$ ]]; then
+                        mode="hard"
+                else
+                        echo "${YELLOW}⚠️ Unknown input. Defaulting to mixed.${RESET}"
+                        mode="mixed"
+                fi
+        fi
+
+        # Select reset mode flag
+        local flag=""
+        case "$mode" in
+                soft) flag="--soft" ;;
+                hard) flag="--hard" ;;
+                mixed) flag="--mixed" ;;
+        esac
+
+        # List staged changes
+        local changes
+        changes=$(git diff --cached --name-status)
+
+        # If NO staged files → do full repo reset instead
+        if [[ -z "$changes" ]]; then
+                echo ""
+                echo "${YELLOW}⚠️ No staged files found.${RESET}"
+                echo "${GRAY}But you can still perform a full reset (${mode}).${RESET}"
+                echo ""
+                printf "${BOLD}${CYAN}🪶 Reset entire repo? (y/N): ${RESET}"
+
+                local confirm
+                read -r confirm
+                confirm="$(echo "$confirm" | tr '[:upper:]' '[:lower:]')"
+
+                if [[ "$confirm" == "y" || "$confirm" == "yes" ]]; then
+                        echo "${GRAY}Resetting entire repo (mode: ${mode})...${RESET}"
+                        git reset $flag && echo "${GREEN}✅ Done.${RESET}"
+                else
+                        echo "${YELLOW}Canceled.${RESET}"
+                fi
+                return
+        fi
+
+        echo ""
+        echo "${BOLD}Select files to unstage (mode: $mode):${RESET}"
+        echo "${GRAY}• Numbers: 1 3 5${RESET}"
+        echo "${GRAY}• Ranges: 1-5${RESET}"
+        echo "${GRAY}• Commas: 1,2-5${RESET}"
+        echo "${GRAY}• All: .${RESET}"
+        echo "${GRAY}• Cancel: x${RESET}"
+        echo ""
+
+        _process_staged_line () {
+                local s="$1" f="$2" i="$3"
+                local icon status_text
+                case "$s" in
+                        M) icon="🟡"; status_text="Modified" ;;
+                        A) icon="🟢"; status_text="Added" ;;
+                        D) icon="🔴"; status_text="Deleted" ;;
+                        *) icon="⚪"; status_text="Other" ;;
+                esac
+                printf "%2d. %s %s %s\n" "$i" "$icon" "$status_text" "$f"
+        }
+
+        local i=1
+        while read -r stat file; do
+                _process_staged_line "$stat" "$file" "$i"
+                files[i]="$file"
+                ((i++))
+        done <<< "$changes"
+
+        echo ""
+        printf "${BOLD}${CYAN}🪶 Enter selection:${RESET} "
+        read -r selection
+
+        case "$selection" in
+                x|q)
+                        echo "${YELLOW}❌ Canceled.${RESET}"
+                        return ;;
+                .)
+                        echo "${GRAY}Resetting ALL (mode: $mode)...${RESET}"
+                        git reset $flag && echo "${GREEN}✅ Done.${RESET}"
+                        return ;;
+        esac
+
+        local -a picked=()
+        local norm="${selection//,/ }"
+
+        for num in ${=norm}; do
+                if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#files[@]} )); then
+                        picked+=("${files[num]}")
+                elif [[ "$num" =~ ^[0-9]+-[0-9]+$ ]]; then
+                        local start="${num%-*}"
+                        local end="${num#*-}"
+                        if (( start >= 1 && end <= ${#files[@]} && start <= end )); then
+                                for ((j=start; j<=end; j++)); do
+                                        picked+=("${files[j]}")
+                                done
+                        else
+                                echo "${RED}⚠️ Invalid range:${RESET} $num"
+                        fi
+                else
+                        echo "${RED}⚠️ Invalid selection:${RESET} $num"
+                fi
+        done
+
+        [[ ${#picked[@]} -eq 0 ]] && {
+                echo "${YELLOW}No files selected.${RESET}"
+                return
+        }
+
+        echo ""
+        echo "${GRAY}Unstaging (mode: $mode)...${RESET}"
+
+        for f in "${picked[@]}"; do
+                git reset $flag "$f" 2>/dev/null && \
+                        echo "  ${GREEN}+${RESET} $f" || \
+                        echo "  ${RED}×${RESET} $f"
+        done
+
+        echo ""
+        echo "${GREEN}✅ Reset complete.${RESET}"
+} 
+# Aliases that simply call gr() in the right "mode"
+alias grs="gr soft"
+alias grh="gr hard"
+alias grm="gr mixed"
+
+# ──────────────────────────────────────────────
+# GIT ALIASES
+# ──────────────────────────────────────────────
+# Basic Git
+alias g='git'
+alias gss='git status'
+alias gaa='git add --all'
+alias gca='git commit --amend'
+
+# Branches
+alias gco='git checkout'
+alias gm='git merge'
+
+# Viewing Changes
+alias gds='git diff --staged'
+alias gll='git log --graph --pretty=format:"%C(yellow)%h%Creset -%C(red)%d%Creset %s %C(green)(%cr) %C(bold blue)<%an>%Creset" --abbrev-commit --all'
+
+# Sync & Remote
+alias gf='git fetch'
+
+# Stash & Reset
+alias gundo='git reset HEAD~1 --mixed'
+alias greset='git reset --hard HEAD'
 
 # ──────────────────────────────────────────────
 # GIT DAY
@@ -2456,7 +2726,9 @@ help_git() {
     echo "  ${fg[green]}ga <files>${reset_color}      git add <files>          ${fg[blue]}# Add specific files${reset_color}"
     echo "  ${fg[green]}gaa${reset_color}             git add --all            ${fg[blue]}# Add all changes${reset_color}"
     echo "  ${fg[green]}gc \"msg\"${reset_color}       git commit -m \"msg\"     ${fg[blue]}# Commit with message${reset_color}"
+    echo "  ${fg[green]}gcai${reset_color}            AI-powered commit        ${fg[blue]}# AI commit with staged files${reset_color}"
     echo "  ${fg[green]}gca${reset_color}             git commit --amend       ${fg[blue]}# Amend last commit${reset_color}"
+    echo "  ${fg[green]}gcaai${reset_color}          AI-powered amend         ${fg[blue]}# AI amend (stages all + amends)${reset_color}"
     echo ""
     echo "${fg[yellow]}🌿 BRANCHES:${reset_color}"
     echo "  ${fg[green]}gb${reset_color}              git branch --color       ${fg[blue]}# List branches${reset_color}"
@@ -3083,6 +3355,37 @@ help_specific_command() {
             echo "${fg[blue]}💡 Pro tip:${reset_color} Use quotes for multi-word messages!"
             ;;
             
+        "gcai")
+            echo "${fg[cyan]}🤖 AI-POWERED GIT COMMIT: $cmd${reset_color}"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "${fg[blue]}AI-Powered Commit:${reset_color}"
+            echo "  gcai                     ${fg[gray]}# AI generates commit message from staged files${reset_color}"
+            echo ""
+            echo "${fg[blue]}Features:${reset_color}"
+            echo "  • Uses AI to generate commit message from staged changes"
+            echo "  • Opens editor with AI-suggested message"
+            echo "  • You can edit the message before committing"
+            echo "  • Works with staged files only"
+            echo ""
+            echo "${fg[blue]}💡 Pro tip:${reset_color} Stage files first with ${fg[green]}ga${reset_color}${fg[gray]} or ${fg[green]}gaa${reset_color}${fg[gray]}, then run ${fg[green]}gcai${reset_color}${fg[gray]}!${reset_color}"
+            ;;
+            
+        "gcaai")
+            echo "${fg[cyan]}🤖 AI-POWERED GIT COMMIT AMEND: $cmd${reset_color}"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "${fg[blue]}AI-Powered Commit Amend:${reset_color}"
+            echo "  gcaai                    ${fg[gray]}# Stages all files + AI generates message + amends commit${reset_color}"
+            echo ""
+            echo "${fg[blue]}Features:${reset_color}"
+            echo "  • Automatically stages all changes (git add -A)"
+            echo "  • Uses AI to generate commit message from all changes"
+            echo "  • Opens editor with AI-suggested message"
+            echo "  • Amends the previous commit (keeps same commit hash)"
+            echo "  • Perfect for fixing typos or adding forgotten files"
+            echo ""
+            echo "${fg[blue]}💡 Pro tip:${reset_color} Use ${fg[green]}gcaai${reset_color}${fg[gray]} when you want to update the last commit with all current changes!${reset_color}"
+            ;;
+            
         "gp")
             echo "${fg[cyan]}⬆️  GIT PUSH: $cmd${reset_color}"
             echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -3473,10 +3776,10 @@ except Exception:
     _RICH_AVAILABLE = False
 
 GEMINI_MODEL = "gemini-2.5-flash"
-client = genai.Client(api_key="API_KEY")
+client = genai.Client(api_key="abc")
 OPENAI_DEFAULT_KEY = os.environ.get(
     "OPENAI_API_KEY",
-    "API_KEY",
+    "sk-abc",
 )
 
 class TerminalAI:
@@ -4000,7 +4303,7 @@ help_ai() {
 # -----------------------------------------------------------------------------
 
 # --- Env Activation ---
-alias activate='source "/Users/harshkashyap/Projects/Dennis Labs/Custom Nerd/customnerd/customnerd-backend/venv/bin/activate"'
+alias activate='source "/Users/harshkashyap/Projects/Dennis Labs/Custom Nerd/customnerd/customnerd-backend/nerd_engine_venv/bin/activate"'
 
 # --- Project Shortcuts ---
 alias dl='cd "/Users/harshkashyap/Projects/Dennis Labs"'
@@ -4109,10 +4412,43 @@ ec2list() {
     --output table
 }
 
+
+#try-again
+tryagain() {
+  local last_cmd
+  last_cmd=$(fc -ln -1 | sed 's/^[ \t]*//')
+
+  if [[ -z "$last_cmd" ]]; then
+    echo "😶 no previous command found."
+    return 1
+  fi
+
+  # if already aihelp
+  if [[ "$last_cmd" == aihelp* ]]; then
+    echo ""
+    echo "🔁  ${BOLD}Re-running last command:${RESET}"
+    echo "   ${CYAN}$last_cmd${RESET}"
+    echo ""
+    eval "$last_cmd"
+    return
+  fi
+
+  # wrap in aihelp
+  echo ""
+  echo "🔮  ${BOLD}Re-running with AI assist:${RESET}"
+  echo "   ${YELLOW}aihelp ${RESET}${CYAN}$last_cmd${RESET}"
+  echo ""
+  eval "aihelp $last_cmd"
+}
+
+
+
 #Running backend simply
-alias runbackend="python -m uvicorn main:app --reload"
+alias runbackend="python3 -m uvicorn main:app --reload"
 
-
+alias zsh='open ~/.zshrc' 
+alias aih='open ~/.ai_helper.py' 
 
 # Terminal Activate (commented out to prevent auto-activation)
 activate
+export PATH="/opt/homebrew/opt/python@3.11/bin:$PATH"
